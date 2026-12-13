@@ -25,12 +25,15 @@ def main():
         raise SystemExit("The chart has fewer than two bars.")
     low = min(rows, key=lambda r: r[col["low"]])
     high = max(rows, key=lambda r: r[col["high"]])
-    first, second = sorted([low, high], key=lambda r: r[col["time_ms"]])
-    price = lambda r: r[col["low"]] if r is low else r[col["high"]]
+    low_anchor = {"t_ms": low[col["time_ms"]], "price": low[col["low"]]}
+    high_anchor = {"t_ms": high[col["time_ms"]], "price": high[col["high"]]}
+    if low_anchor["t_ms"] == high_anchor["t_ms"]:
+        raise SystemExit("The swing high and low share a timestamp; no trendline was placed.")
+    anchors = sorted([low_anchor, high_anchor], key=lambda a: a["t_ms"])
     placed = b.drawing.object_place(
         chart["uri"],
         "trendline",
-        anchors=[{"t_ms": first[col["time_ms"]], "price": price(first)}, {"t_ms": second[col["time_ms"]], "price": price(second)}],
+        anchors=anchors,
         text="swing",
     )
     # The drawing carries this agent as its author — `agent:<pairing>` — which finds them all again.

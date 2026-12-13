@@ -134,6 +134,10 @@ _sig("bx_make_markets", ctypes.c_int, _c, _c, _c, _c, ctypes.POINTER(_vp), ctype
 # An engine older than the doctor (0.1.383) has no bx_workspace_held; workspace_held() says so.
 if hasattr(_lib, "bx_workspace_held"):
     _sig("bx_workspace_held", _vp, _c)
+# An engine older than keys for another computer has no bx_link_open: link_open() says so.
+if hasattr(_lib, "bx_link_open"):
+    _sig("bx_link_open", _vp, _c, _c)
+    _sig("bx_link_close", ctypes.c_int, ctypes.c_uint64)
 
 
 def _b(s: Optional[str]) -> Optional[bytes]:
@@ -143,6 +147,23 @@ def _b(s: Optional[str]) -> Optional[bytes]:
 def _why() -> str:
     w = _lib.bx_last_error()
     return w.decode("utf-8", "replace") if w else "Bentrix answered with no words"
+
+
+_links: Dict[int, None] = {}
+
+
+def link_open(key: str) -> Tuple[str, str]:
+    """**The loopback door of an agent on another computer**: ``(url, token)`` for ``key`` (``bxr_...``), made by the engine library (``bx_link_open``) - the link is dialled at the first
+    request, through ``BENTRIX_AGENT_HOST`` when it is set, else the relay. The door is closed when the process ends."""
+    if not hasattr(_lib, "bx_link_open"):
+        raise RuntimeError("Bentrix's engine library does not hold keys for another computer: update Bentrix.")
+    said = json.loads(_text(_lib.bx_link_open(_b(key), None)))
+    if not _links:
+        import atexit
+
+        atexit.register(lambda: [_lib.bx_link_close(i) for i in list(_links)])
+    _links[int(said["id"])] = None
+    return str(said["url"]), str(said["token"])
 
 
 class OpenRefused(RuntimeError):

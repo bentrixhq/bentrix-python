@@ -24,6 +24,10 @@ from ._runtime import BentrixError
 
 ENDPOINT_FILE = "endpoint.json"
 SECRET_FILE = "local.secret"
+#: A signed-in Bentrix keeps its endpoint and secret in the account's own folder and says where in this file, in the folder above.
+POINTER_FILE = "agents-folder.json"
+#: The environment variable a key made on this computer is read from.
+KEY_ENV = "BENTRIX_AGENT_KEY"
 #: Used when no name is given and none is in the environment.
 DEFAULT_CLIENT = "python sdk"
 
@@ -52,6 +56,25 @@ def agents_dir() -> Path:
     if home:
         return Path(home) / ".local" / "share" / "bentrix" / "agents"
     return Path("bentrix-agents")
+
+
+def current_agents_dir() -> Path:
+    """The agents folder of the running application: the folder its pointer names, else :func:`agents_dir`.
+
+    A signed-in Bentrix keeps ``endpoint.json`` and ``local.secret`` in the account's own folder and writes
+    ``agents-folder.json`` ``{folder, pid}`` (no secret) at the well-known folder, so a program finds it with no
+    argument. The pointer is followed only while its process lives and the folder holds an endpoint file; otherwise
+    this is :func:`agents_dir`, where an application that is not signed in has always kept them.
+    """
+    well_known = agents_dir()
+    try:
+        doc = json.loads((well_known / POINTER_FILE).read_text(encoding="utf-8"))
+        folder, pid = doc["folder"], doc["pid"]
+        if isinstance(folder, str) and folder and isinstance(pid, int) and pid_alive(pid) and (Path(folder) / ENDPOINT_FILE).is_file():
+            return Path(folder)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return well_known
 
 
 def pid_alive(pid: int) -> bool:
@@ -124,16 +147,40 @@ def default_name() -> str:
     return f"{DEFAULT_CLIENT} ({script})" if script and not script.startswith("-") else DEFAULT_CLIENT
 
 
+def pairing_refusal(status: int, code: str, message: str) -> BentrixError:
+    """**What a refused pairing request is**, in the words the person is told: the secret was wrong, too many attempts, or any other answer. Pure: both transports
+    (the blocking ``pair`` and the asynchronous ``pair_async``) raise what this returns."""
+    if code == "wrong_secret":
+        return PairingRefused(
+            f"Bentrix refused the secret in the secret file ({message}). It writes a new secret at every start: "
+            "the file may be from an earlier run, or from another installation."
+        )
+    if code == "rate_limited":
+        return PairingRefused(f"too many pairing attempts; wait and try again ({message})")
+    return PairingRefused(f"Bentrix answered the pairing request with HTTP {status} {code}: {message}")
+
+
+def _pairing_body(secret: str, name: str, version: Optional[str]) -> bytes:
+    client: Dict[str, Any] = {"name": name}
+    if version:
+        client["version"] = version
+    return json.dumps({"secret": secret, "client": client}).encode("utf-8")
+
+
+def _token_of(doc: Any) -> str:
+    token = doc.get("token") if isinstance(doc, dict) else None
+    if not isinstance(token, str) or not token:
+        raise PairingRefused("Bentrix answered the pairing request with no token")
+    return token
+
+
 def pair(url: str, secret: str, name: str, version: Optional[str] = None, timeout: float = 10.0) -> str:
     """Present the secret to ``<url>/pair`` and return the token.
 
     The secret travels in the body of this one request, over loopback, and is in no URL, header,
     log line or exception message.
     """
-    client: Dict[str, Any] = {"name": name}
-    if version:
-        client["version"] = version
-    body = json.dumps({"secret": secret, "client": client}).encode("utf-8")
+    body = _pairing_body(secret, name, version)
     req = urllib.request.Request(
         url.rstrip("/") + "/pair", data=body, headers={"Content-Type": "application/json"}, method="POST"
     )
@@ -142,20 +189,43 @@ def pair(url: str, secret: str, name: str, version: Optional[str] = None, timeou
             doc = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         code, message = _error_of(e)
-        if code == "wrong_secret":
-            raise PairingRefused(
-                f"Bentrix refused the secret in the secret file ({message}). It writes a new secret at every start: "
-                "the file may be from an earlier run, or from another installation."
-            ) from None
-        if code == "rate_limited":
-            raise PairingRefused(f"too many pairing attempts; wait and try again ({message})") from None
-        raise PairingRefused(f"Bentrix answered the pairing request with HTTP {e.code} {code}: {message}") from None
+        raise pairing_refusal(e.code, code, message) from None
     except (urllib.error.URLError, OSError) as e:
         raise NotRunning(f"Bentrix does not answer at {url} ({type(getattr(e, 'reason', e)).__name__})") from None
-    token = doc.get("token") if isinstance(doc, dict) else None
-    if not isinstance(token, str) or not token:
-        raise PairingRefused("Bentrix answered the pairing request with no token")
-    return token
+    return _token_of(doc)
+
+
+async def pair_async(url: str, secret: str, name: str, version: Optional[str] = None, timeout: float = 10.0) -> str:
+    """``pair`` over the asynchronous transport: present the secret to ``<url>/pair`` and return the token. The secret travels in the body of this one request, over
+    loopback, and is in no URL, header, log line or exception message."""
+    import asyncio
+
+    from . import _http_async
+
+    async def exchange() -> str:
+        sent = await _http_async.post(url.rstrip("/") + "/pair", {"Content-Type": "application/json"}, _pairing_body(secret, name, version))
+        try:
+            raw = await sent.body.read()
+        finally:
+            sent.close()
+        if sent.status >= 400:
+            try:
+                err = json.loads(raw.decode("utf-8")).get("error", {})
+                code, message = str(err.get("code", "")), str(err.get("message", ""))
+            except (ValueError, AttributeError):
+                code, message = "", ""
+            raise pairing_refusal(sent.status, code, message)
+        try:
+            return _token_of(json.loads(raw.decode("utf-8")))
+        except ValueError:
+            raise PairingRefused("Bentrix answered the pairing request with no token") from None
+
+    try:
+        return await asyncio.wait_for(exchange(), timeout)
+    except asyncio.TimeoutError:
+        raise NotRunning(f"Bentrix does not answer at {url} (TimeoutError)") from None
+    except OSError as e:
+        raise NotRunning(f"Bentrix does not answer at {url} ({type(e).__name__})") from None
 
 
 def _error_of(e: urllib.error.HTTPError) -> Tuple[str, str]:
@@ -166,8 +236,29 @@ def _error_of(e: urllib.error.HTTPError) -> Tuple[str, str]:
         return "", ""
 
 
-def discover(folder: Optional[Path] = None, name: Optional[str] = None) -> Tuple[str, str]:
-    """Find the running application and get a token: ``(url, token)``."""
-    folder = Path(folder) if folder is not None else agents_dir()
+def is_remote_key(key: Optional[str]) -> bool:
+    """Whether a key is for an agent on another computer (``bxr_...``): it is carried to Bentrix by the engine library's link, never presented as a bearer."""
+    return bool(key) and key.strip().startswith("bxr_")
+
+
+def open_link(key: str) -> Tuple[str, str]:
+    """``(url, token)`` of the loopback door of the link ``key`` names - the engine library's, so ``libbentrix`` must be found as ``open()`` finds it."""
+    from . import _native
+
+    return _native.link_open(key)
+
+
+def key_of(key: Optional[str] = None) -> Optional[str]:
+    """**The key to present, if there is one**: the one given, else ``BENTRIX_AGENT_KEY``. A key is the bearer itself - nothing is paired and ``local.secret`` is not read."""
+    key = (key if key is not None else os.environ.get(KEY_ENV, "")).strip()
+    return key or None
+
+
+def discover(folder: Optional[Path] = None, name: Optional[str] = None, key: Optional[str] = None) -> Tuple[str, str]:
+    """Find the running application and get a token: ``(url, token)``. With a key (given, or ``BENTRIX_AGENT_KEY``) the key is the token and nothing is paired."""
+    folder = Path(folder) if folder is not None else current_agents_dir()
     url = read_endpoint(folder)["url"]
+    presented = key_of(key)
+    if presented is not None:
+        return url, presented
     return url, pair(url, read_secret(folder), name or default_name())

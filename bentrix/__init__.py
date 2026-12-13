@@ -20,15 +20,19 @@ from ._discovery import (
     NotRunning,
     PairingRefused,
     agents_dir,
+    current_agents_dir,
     default_name,
     discover,
+    is_remote_key,
+    key_of,
+    open_link,
     pair,
     read_endpoint,
     read_secret,
 )
 from ._generated import CATALOGUE_DIGEST, CATALOGUE_VERSION, Bentrix as _Client
 # The object model over either door.
-from .core import Account, Answer, Bench, Bentrix, Candle, Deal, Error, Event, Exposure, Held, NotSignedIn, Order, Position, Quote, Refused, iso, ms
+from .core import Account, Answer, Bench, Bentrix, Candle, Deal, Error, Event, Exposure, Held, NotSignedIn, Order, Position, Quote, Refused, iso, ms, to_frame
 from .events import Events
 # `@bentrix.model`: a model file is the same code in the full SDK as under Bentrix's model host.
 from .model import model, export_manifest, OnnxModel, Model as ModelFile
@@ -38,6 +42,11 @@ from .model import Output, OutputRefused
 from .practice import Practice, practice
 # A refused order in one line: its words, what to change, the Docs' page.
 from .refusals import explain
+# A scenario from code (`bentrix.Scenario`, `bentrix.scenario.arrays`): the builders generated from the registry of
+# scenario components; NumPy is loaded only when a scenario's days are asked for as arrays.
+from . import scenario
+from .scenario import Scenario
+from .scenario import Curriculum, Space
 from ._runtime import (
     BentrixError,
     IncompatibleCatalogue,
@@ -52,10 +61,27 @@ from ._runtime import (
 # (``bentrix.pairing``, ``bentrix.model``, ``bentrix.gym``, ...). The names below it stay importable.
 __all__ = [
     "open", "connect", "practice", "Practice", "Bentrix", "Bench", "Answer", "ms", "iso", "explain", "model", "Events",
-    "Position", "Order", "Account", "Deal", "Event", "Quote", "Candle", "Exposure",
+    "Position", "Order", "Account", "Deal", "Event", "Quote", "Candle", "Exposure", "to_frame",
     "Error", "Refused", "Held", "NotSignedIn", "ToolError", "RpcError", "NotRunning", "PairingRefused", "IncompatibleCatalogue",
     "InputRequired", "JobFailed", "Job", "CATALOGUE_VERSION",
+    "connect_async", "AsyncBentrix", "AsyncBench",
 ]
+
+
+def connect_async(*args: Any, **kwargs: Any) -> Any:
+    """**Open a connection, asynchronously** - ``connect``'s arguments; awaited, or entered with ``async with``, it answers a ``bentrix.AsyncBentrix``
+    (``bentrix.core_async``). The asynchronous modules are loaded when this is first called, not when ``bentrix`` is imported."""
+    from .core_async import connect_async as _connect_async
+
+    return _connect_async(*args, **kwargs)
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("AsyncBentrix", "AsyncBench"):
+        from . import core_async
+
+        return getattr(core_async, name)
+    raise AttributeError(f"module 'bentrix' has no attribute {name!r}")
 
 
 def open(where: Any = None, store: Optional[Union[str, Path]] = None, *, raise_refusals: bool = False) -> Bentrix:  # noqa: A001
@@ -90,6 +116,7 @@ def connect(
     *,
     agents_folder: Optional[Union[str, Path]] = None,
     name: Optional[str] = None,
+    key: Optional[str] = None,
     **kwargs: Any,
 ) -> Bentrix:
     """Open a connection.
@@ -101,14 +128,22 @@ def connect(
       It raises :class:`NotRunning` when there is no live application and :class:`PairingRefused`
       when the application says no.
     * ``connect(url)`` pairs with that endpoint; ``connect(token=...)`` finds the endpoint only.
+    * ``connect(key="bxr_...")`` (or ``BENTRIX_AGENT_KEY``) is an agent on another computer: the engine library opens the sealed link (through ``BENTRIX_AGENT_HOST``, else the relay) and
+      this connects to its loopback door; ``libbentrix`` must be found as ``open()`` finds it.
+    * ``connect(key="bxk_...")`` (or ``BENTRIX_AGENT_KEY`` in the environment) presents a key made on this computer (Settings > Agents > Add an agent): the key is the bearer, nothing
+      is paired and ``local.secret`` is not read. Keep a key in your own secret store, never in a repository.
     """
     folder = Path(agents_folder) if agents_folder is not None else None
+    if url is None and token is None and is_remote_key(key_of(key)):
+        url, token = open_link(key_of(key))
+    if token is None and key_of(key) is not None:
+        token = key_of(key)
     if token is None and url is None:
         url, token = discover(folder, name)
     elif token is None:
-        token = pair(url, read_secret(folder or agents_dir()), name or default_name())
+        token = pair(url, read_secret(folder or current_agents_dir()), name or default_name())
     elif url is None:
-        url = read_endpoint(folder or agents_dir())["url"]
+        url = read_endpoint(folder or current_agents_dir())["url"]
     from .core import _AppDoor
 
     raise_refusals = bool(kwargs.pop("raise_refusals", False))

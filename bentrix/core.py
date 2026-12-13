@@ -35,12 +35,21 @@ milliseconds, a ``datetime``, or a string read in UTC (``"2024-03-04 07:40"``).
 from __future__ import annotations
 
 import datetime as _dt
+import warnings
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Literal, Mapping, Optional, Sequence, Tuple, Union, overload
 from urllib.parse import quote
 
 
 from ._runtime import Error, ToolError
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+
+def _spelled(old: str, new: str) -> None:
+    """One MINOR's warning for an old spelling that still works."""
+    warnings.warn(f"{old} is deprecated: call {new}", DeprecationWarning, stacklevel=3)
 
 
 class Held(Error):
@@ -94,223 +103,12 @@ def iso(at_ms: int) -> str:
     return t.strftime("%Y-%m-%d %H:%M:%S") + (f".{at_ms % 1000:03d}" if at_ms % 1000 else "")
 
 
-class _Record(dict):
-    """**A record of the workbench's**: a dict whose keys read as attributes too (``position.sl`` and
-    ``position["sl"]``). Each kind declares its fields - an editor completes them, and a typo fails at the attribute,
-    naming the fields there are."""
-
-    def __getattr__(self, name: str) -> Any:
-        try:
-            return self[name]
-        except KeyError:
-            fields = ", ".join(_fields(type(self)) or sorted(self))
-            raise AttributeError(f"{type(self).__name__} has no {name!r}; it has {fields}") from None
-
-    def __dir__(self) -> List[str]:
-        return sorted(set(super().__dir__()) | set(_fields(type(self))) | set(self))
-
-
-def _fields(kind: type) -> List[str]:
-    """A record kind's declared fields, in order, from its annotations."""
-    out: List[str] = []
-    for k in reversed(kind.__mro__):
-        out += [f for f in k.__dict__.get("__annotations__", {}) if f not in out]
-    return out
-
-
-# Each kind's fields are the engine's own answer, field for field: sdk/python/tests/test_bench.py's census reads them
-# from a workbench and refuses one declared and not answered, or answered and not declared.
-
-
-class Position(_Record):
-    """An open position, as the workbench's book holds it."""
-
-    ticket: int
-    symbol: str
-    side: str
-    volume: float
-    price_open: float
-    price_current: float
-    sl: float
-    tp: float
-    profit: float
-    #: The opening side's charge, money out negative as a deal's and the account's.
-    commission: float
-    swap: float
-    opened_ms: int
-    identifier: int
-    magic: int
-    tag: Optional[str]
-    group: Optional[int]
-    trail: Optional[float]
-    best: Optional[float]
-    worst: Optional[float]
-    best_price: Optional[float]
-    worst_price: Optional[float]
-
-    @property
-    def lots(self) -> float:
-        """Its volume, in lots."""
-        return self["volume"]
-
-    @property
-    def entry(self) -> float:
-        """The price it opened at (``price_open``)."""
-        return self["price_open"]
-
-
-class Order(_Record):
-    """A resting order, as the workbench's book holds it."""
-
-    ticket: int
-    symbol: str
-    kind: str
-    volume: float
-    price: float
-    stop_limit: Optional[float]
-    sl: float
-    tp: float
-    expires_ms: Optional[int]
-    magic: int
-    tag: Optional[str]
-    group: Optional[int]
-
-    @property
-    def lots(self) -> float:
-        """Its volume, in lots."""
-        return self["volume"]
-
-
-class Account(_Record):
-    """The workbench's account, in its currency: what it holds now and its totals since the workbench began."""
-
-    bench: str
-    source: str
-    currency: str
-    balance: float
-    equity: float
-    margin: float
-    free_margin: float
-    margin_level_pct: Optional[float]
-    stop_out_pct: Optional[float]
-    leverage: Optional[int]
-    profit: Optional[float]
-    realized: Optional[float]
-    commission: Optional[float]
-    swap: Optional[float]
-    peak_equity: Optional[float]
-    drawdown: Optional[float]
-    max_drawdown: Optional[float]
-
-    @property
-    def free(self) -> float:
-        """The free margin."""
-        return self["free_margin"]
-
-    @property
-    def level(self) -> Optional[float]:
-        """The margin level, in per cent."""
-        return self["margin_level_pct"]
-
-    @property
-    def peak(self) -> Optional[float]:
-        """The highest equity since the workbench began."""
-        return self["peak_equity"]
-
-
-class Deal(_Record):
-    """A deal: an entry ``in``, ``out``, ``in_out`` or ``out_by``, at ``time_ms`` and ``price``, and what it made."""
-
-    ticket: int
-    order: int
-    position: int
-    symbol: str
-    side: str
-    entry: str
-    volume: float
-    price: float
-    time_ms: int
-    profit: float
-    commission: float
-    swap: float
-    magic: int
-    tag: Optional[str]
-    group: Optional[int]
-    best: Optional[float]
-    worst: Optional[float]
-    best_price: Optional[float]
-    worst_price: Optional[float]
-    #: Why it was made: ``order`` (an order made it), ``sl``, ``tp`` or ``stop_out`` (the venue's own stop, target or
-    #: stop-out), ``venue`` (the venue by itself); ``None`` on a real account's.
-    reason: Optional[str]
-
-    @property
-    def lots(self) -> float:
-        """Its volume, in lots."""
-        return self["volume"]
-
-
-class Event(_Record):
-    """One entry of the venue's event log: its ``type`` and ``reason``, at ``time_ms``, numbered by ``seq``."""
-
-    seq: int
-    type: str
-    reason: Optional[str]
-    time_ms: int
-    symbol: Optional[str]
-    side: Optional[str]
-    volume: Optional[float]
-    price: Optional[float]
-    bid: Optional[float]
-    ask: Optional[float]
-    amount: Optional[float]
-    order: Optional[int]
-    position: Optional[int]
-    trigger: Optional[str]
-    tag: Optional[str]
-    group: Optional[int]
-
-
-class Quote(_Record):
-    """A market's bid and ask at the clock, ``at_ms`` the tick's moment (none before the first)."""
-
-    symbol: str
-    bid: float
-    ask: float
-    digits: int
-    at_ms: Optional[int]
-
-    @property
-    def time(self) -> Optional[int]:
-        """The tick's moment (``at_ms``)."""
-        return self["at_ms"]
-
-
-class Tick(_Record):
-    """One tick: its moment and prices, the venue's ``last`` and ``volume``, MetaTrader's ``flags``."""
-
-    time_ms: int
-    bid: float
-    ask: float
-    last: float
-    volume: float
-    flags: int
-
-
-class Candle(_Record):
-    """A closed candle: its open ``time`` (UTC ms) and prices."""
-
-    time: int
-    open: float
-    high: float
-    low: float
-    close: float
-    volume: float
-
-    @property
-    def time_ms(self) -> int:
-        """Its open time, as a strategy's ``Bar`` names it."""
-        return self["time"]
+# **The workbench's records and enumerated words are generated** (``records.py``, from the Bench table), hold no I/O and are
+# re-exported here so ``from bentrix.core import Position`` keeps working. ``Exposure`` stays here: its answer is read raw.
+from .records import (  # noqa: F401
+    Account, Candle, Deal, DealEntry, DealReason, Event, KINDS, Order, OrderKind, Outcome, Position, Quote, Side, Tick,
+    _fields, _Record, read_account, read_candle, read_deal, read_event, read_order, read_position, read_quote, read_tick,
+)
 
 
 class Exposure(_Record):
@@ -413,6 +211,30 @@ class Bars:
 
     def __len__(self) -> int:
         return len(self.rows)
+
+    def to_frame(self) -> "pd.DataFrame":
+        """The closed candles as a pandas ``DataFrame``: one row a candle, oldest first, the columns ``COLUMNS`` (``time`` in UTC ms as
+        ``int64``). pandas is imported here, not at import."""
+        import pandas as pd  # here, not at import: bentrix itself depends on nothing; a frame needs pandas
+
+        return pd.DataFrame(self._columns, columns=list(self.COLUMNS))
+
+
+def to_frame(records: Sequence[Mapping[str, Any]], kind: Optional[str] = None) -> "pd.DataFrame":
+    """**A list of the workbench's records as a pandas** ``DataFrame``: ``bentrix.to_frame(bench.deals())`` - one row a record, one column a
+    field in the table's order, a field the engine did not answer ``None``. Of no record there is still the kind's columns when its name
+    is given: ``to_frame([], "Deal")``. pandas is imported here, not at import: bentrix itself depends on nothing; a frame needs pandas."""
+    import pandas as pd
+
+    if records:
+        columns = _fields(type(records[0]))
+    elif kind is not None:
+        if kind not in KINDS:
+            raise ValueError(f"{kind!r} is not a record kind; the kinds are {', '.join(sorted(KINDS))}")
+        columns = _fields(KINDS[kind])
+    else:
+        columns = []
+    return pd.DataFrame([dict(r) for r in records], columns=columns or None)
 
 
 # ---- the doors -------------------------------------------------------------------------------------------
@@ -742,19 +564,47 @@ class Bench:
         """Where its days end (UTC ms) - read without its engine, as a sealed part's are."""
         return int((self._facts().get("bounds") or {}).get("to_ms"))
 
+    @overload
+    def step(self, interval: str = "M1", symbol: Optional[str] = None) -> Optional[Candle]: ...
+
+    @overload
+    def step(self, interval: str = "M1", symbol: Optional[str] = None, *, ticks: int) -> int: ...
+
+    @overload
+    def step(self, interval: str = "M1", symbol: Optional[str] = None, *, all: Literal[True]) -> Optional[Dict[str, Candle]]: ...
+
     def step(self, interval: str = "M1", symbol: Optional[str] = None, *, ticks: Optional[int] = None, all: bool = False) -> Any:  # noqa: A002
         """**To the next close of ``interval``**: the candle that closed (a ``Candle``), or ``None`` where the clock moves
-        no further; ``all=True``, a ``dict`` of every market's candle by symbol. ``ticks=n`` moves ``n`` ticks instead and
-        answers where the clock stands.
+        no further.
 
         A workbench that has lived through no tick yet first lives through its first (a jump never invents a first
         quote - the product's own rule, *press Play*): from a tape's start both doors reach the first candle that holds
         ticks alike. The engine reads the close in one call; through the application the replay steps a tick, when it
-        must, then a candle."""
+        must, then a candle.
+
+        ``ticks=n`` and ``all=True`` are the old spellings of :meth:`step_ticks` and :meth:`step_all`; they still work and
+        warn (``DeprecationWarning``) for one MINOR."""
         if ticks is not None:
-            moved = self._call("replay_step", unit="tick", n=int(ticks))
-            return int(moved.get("cursor_ms", self.now))
-        syms = self.markets if all else [self._symbol(symbol)]
+            _spelled("step(ticks=n)", "step_ticks(n)")
+            return self.step_ticks(ticks)
+        if all:
+            _spelled("step(interval, all=True)", "step_all(interval)")
+            return self._to_close(interval, self.markets)
+        closed = self._to_close(interval, [self._symbol(symbol)])
+        return None if closed is None else next(iter(closed.values()), None)
+
+    def step_ticks(self, n: int = 1) -> int:
+        """**``n`` ticks forward**, whatever the candles do; where the clock stands (UTC ms)."""
+        moved = self._call("replay_step", unit="tick", n=int(n))
+        return int(moved.get("cursor_ms", self.now))
+
+    def step_all(self, interval: str = "M1") -> Dict[str, Candle]:
+        """**To the next close of ``interval`` in every market of the workbench**: each market's candle that closed, by
+        symbol; ``{}`` where the clock moves no further."""
+        return self._to_close(interval, self.markets) or {}
+
+    def _to_close(self, interval: str, syms: List[str]) -> Optional[Dict[str, Candle]]:
+        """The candles of ``syms`` that closed at the next close of ``interval``, or ``None`` where the clock moves no further."""
         engine = self.bx.engine
         if engine is not None:
             self._arm()
@@ -776,7 +626,7 @@ class Bench:
                 rows = self.window([interval], 1, s)[interval].rows
                 if rows:
                     closed[s] = Candle(zip(Bars.COLUMNS, rows[-1]))
-        return closed if all else closed.get(syms[0])
+        return closed
 
     def candle(self, interval: str, at: Moment) -> Tuple[int, int]:
         """The candle of ``interval`` holding ``at``, as the workbench's chart cuts it: ``(opens, closes)`` in UTC ms - a

@@ -11,6 +11,7 @@ from ._discovery import (  # noqa: F401
     NotRunning,
     PairingRefused,
     agents_dir,
+    current_agents_dir,
     default_name,
     discover,
     pair,
@@ -20,6 +21,6 @@ from ._discovery import (  # noqa: F401
 from ._generated import CATALOGUE_DIGEST, CATALOGUE_VERSION  # noqa: F401
 
 __all__ = [
-    "discover", "pair", "agents_dir", "read_endpoint", "read_secret", "default_name", "ENDPOINT_FILE", "SECRET_FILE",
+    "discover", "pair", "agents_dir", "current_agents_dir", "read_endpoint", "read_secret", "default_name", "ENDPOINT_FILE", "SECRET_FILE",
     "NotRunning", "PairingRefused", "CATALOGUE_VERSION", "CATALOGUE_DIGEST",
 ]

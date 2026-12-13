@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bentrix"
-version = "0.2.383"
+version = "0.3.906"
 description = "The Python client of Bentrix: every capability of a running Bentrix over its MCP endpoint, and Bentrix's engine in your own program."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -30,4 +30,4 @@ gym = ["numpy>=1.21", "gymnasium>=0.29"]
 packages = ["bentrix"]
 
 [tool.setuptools.package-data]
-bentrix = ["_examples/*.py"]
+bentrix = ["_examples/*.py", "py.typed"]

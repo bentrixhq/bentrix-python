@@ -33,11 +33,19 @@ Bentrix (``bentrix.live.Remote``), whichever ``local`` is. What it computes is t
   previous episode's deals.
 - **Evaluation** — ``evaluate`` runs a policy over ten seeds by default and reports the interquartile
   mean with a bootstrap interval (``iqm``). It runs your policy, so it lives with you.
+- **The generator's truth** (a scenario market of a laboratory's replay) — ``observe_truth`` names what of it the
+  observation holds, as a ``truth`` vector read strictly before each close: ``regime``, ``noise_volatility``,
+  ``acting``, ``events``.
+- **A curriculum** — ``CurriculumEnv`` plays one episode of generated markets per ``reset``, served by a curriculum
+  session's policy and scored by your ``score``; ``worker_seed`` and ``CurriculumMaker`` give each worker of a
+  ``bentrix.pool.pool`` a session of its own.
 """
 
 from __future__ import annotations
 
+import hashlib
 import math
+import os
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -111,7 +119,10 @@ def _plain(a: Any) -> Any:
 
 
 def _obs(o: Dict[str, Any]) -> Dict[str, np.ndarray]:
-    return {"market": np.asarray(o["market"], dtype=np.float32), "account": np.asarray(o["account"], dtype=np.float32)}
+    out = {"market": np.asarray(o["market"], dtype=np.float32), "account": np.asarray(o["account"], dtype=np.float32)}
+    if "truth" in o:
+        out["truth"] = np.asarray(o["truth"], dtype=np.float32)
+    return out
 
 
 class TradingEnv(_Base):
@@ -139,6 +150,7 @@ class TradingEnv(_Base):
         max_points: float = 10_000.0,
         follow: bool = False,
         max_steps: Optional[int] = None,
+        observe_truth: Optional[Sequence[str]] = None,
     ):
         if action not in ACTIONS:
             raise ValueError(f"{action} is not an action kind; one of {', '.join(ACTIONS)}")
@@ -182,8 +194,11 @@ class TradingEnv(_Base):
             max_points=max_points,
             follow=follow or None,
             max_steps=max_steps,
+            observe_truth=list(observe_truth) if observe_truth else None,
         )
         self.env_id = made["env"]
+        #: The truth's meaning, one name a place of its vector (``env_make``'s), where ``observe_truth`` was asked.
+        self.truth_meaning: List[str] = list(made.get("observation_space", {}).get("truth", {}).get("meaning", []))
         self.bench, self.symbol, self.interval, self.window = bench, made["symbol"], interval, window
         self.action_kind, self.reward_name, self.episode, self.episode_bars = action, reward, episode, episode_bars
         self.live = bool(made.get("live"))
@@ -192,12 +207,13 @@ class TradingEnv(_Base):
         self.cursor = self.end = None
         self.opening = 1.0
         if _spaces is not None:
-            self.observation_space = _spaces.Dict(
-                {
-                    "market": _spaces.Box(-np.inf, np.inf, shape=(window, 4), dtype=np.float32),
-                    "account": _spaces.Box(-np.inf, np.inf, shape=(3,), dtype=np.float32),
-                }
-            )
+            parts = {
+                "market": _spaces.Box(-np.inf, np.inf, shape=(window, 4), dtype=np.float32),
+                "account": _spaces.Box(-np.inf, np.inf, shape=(3,), dtype=np.float32),
+            }
+            if self.truth_meaning:
+                parts["truth"] = _spaces.Box(-np.inf, np.inf, shape=(len(self.truth_meaning),), dtype=np.float32)
+            self.observation_space = _spaces.Dict(parts)
             if action == "discrete":
                 self.action_space = _spaces.Discrete(3)
             elif action == "continuous":
@@ -241,6 +257,159 @@ class TradingEnv(_Base):
         there (``env_observe``); what ``bentrix.live.parity`` sets beside a live decision."""
         self.cursor = at_ms
         return _obs(self.local.call("env_observe", env=self.env_id, at_ms=at_ms)["obs"])
+
+
+#: The policies that learn from a score: a ``CurriculumEnv`` of one of them needs ``score``.
+LEARNING = ("ladder", "replay", "targeted", "search")
+
+
+def worker_seed(seed: int, index: int) -> int:
+    """**A pool worker's session seed**: the first eight bytes, big-endian, of ``sha256("bentrix-worker|<seed>|<index>")``
+    - every worker its own curriculum session, the same on every computer."""
+    digest = hashlib.sha256(f"bentrix-worker|{int(seed)}|{int(index)}".encode()).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
+class CurriculumEnv(_Base):
+    """**Episodes of generated markets served by a curriculum** — a Gymnasium environment whose every ``reset`` is a
+    new scenario: the session's policy chooses it (``curriculum_open``'s), Bentrix keeps its markets and makes a
+    workbench for them alike ``like`` (``scenario_episode``), and a ``TradingEnv`` plays it.
+
+    ``reset`` first scores the episode that ended, where ``score`` is given: ``score(summary)`` - ``summary`` is
+    ``{"rewards", "steps", "equity": the last equity over the opening, "info": the last step's}`` - a number from 0 to 1,
+    higher where the agent did better, fed back with the serve's number and its workbench. ``score`` is required for
+    the policies that learn (``ladder``, ``replay``, ``targeted``, ``search``). ``reset(options={"request": {...}})``
+    asks this one serve for a level, a weakness, a band or a cell. ``info["curriculum"]`` is the serve: its
+    ``session``, ``n``, ``level``, ``how`` and ``identity``.
+
+    **The spaces are fixed**: with ``observe_truth``, the ``truth`` vector is padded with zeros to ``truth_width``, and
+    a scenario needing more is refused at ``reset`` with its width; everything else is the same shape every episode.
+    ``env`` is ``TradingEnv``'s own arguments (``interval``, ``window``, ``action``, ``reward``, ``observe_truth`` …).
+
+    ``close`` keeps the session's whole log at ``curriculum_log`` - written as ``<name>.session`` into ``log_to`` where
+    a folder is given, how a pool's logs outlive its workers - closes the session and the environment, and forgets
+    every episode of this workspace (``generated_forget``)."""
+
+    metadata = {"render_modes": []}
+
+    def __init__(
+        self,
+        local: Any,
+        laboratory: str,
+        like: str,
+        *,
+        seed: int,
+        policy: Union[str, Dict[str, Any]],
+        name: str,
+        curriculum: Optional[str] = None,
+        probe: int = 5,
+        score: Optional[Callable[[Dict[str, Any]], float]] = None,
+        days: int = 20,
+        truth_width: int = 64,
+        log_to: Optional[str] = None,
+        **env: Any,
+    ):
+        policy = {"name": policy} if isinstance(policy, str) else dict(policy)
+        kind = str(policy.get("name", "")).split("@")[0]
+        if score is None and kind in LEARNING:
+            raise ValueError(f"the {kind} policy learns from scores: give score, a function of an episode's summary answering 0 to 1")
+        self.local, self.laboratory, self.like, self.name = local, laboratory, like, name
+        self.score, self.days, self.truth_width, self.log_to, self.env = score, days, truth_width, log_to, env
+        self.seed_given = int(seed)
+        opened = local.call("curriculum_open", curriculum=curriculum, seed=int(seed), policy=policy, name=name, probe=probe)
+        self.session: str = opened["session"]
+        self.curriculum_log: Optional[str] = None
+        self.inner: Optional[TradingEnv] = None
+        self.episode: Optional[Dict[str, Any]] = None
+        self._summary: Optional[Dict[str, Any]] = None
+        if _spaces is not None:
+            window = int(env.get("window", 32))
+            parts = {
+                "market": _spaces.Box(-np.inf, np.inf, shape=(window, 4), dtype=np.float32),
+                "account": _spaces.Box(-np.inf, np.inf, shape=(3,), dtype=np.float32),
+            }
+            if env.get("observe_truth"):
+                parts["truth"] = _spaces.Box(-np.inf, np.inf, shape=(truth_width,), dtype=np.float32)
+            self.observation_space = _spaces.Dict(parts)
+            action, max_points = env.get("action", "discrete"), float(env.get("max_points", 10_000.0))
+            if action == "discrete":
+                self.action_space = _spaces.Discrete(3)
+            elif action == "continuous":
+                self.action_space = _spaces.Box(-1.0, 1.0, shape=(1,), dtype=np.float32)
+            else:
+                points = _spaces.Box(0.0, max_points, shape=(1,), dtype=np.float32)
+                self.action_space = _spaces.Dict({"side": _spaces.Discrete(3), "size": _spaces.Box(0.0, 1.0, shape=(1,), dtype=np.float32), "stop": points, "target": points})
+
+    def _padded(self, obs: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+        if "truth" in obs:
+            t = obs["truth"]
+            obs["truth"] = np.concatenate([t, np.zeros(self.truth_width - len(t), dtype=np.float32)])
+        return obs
+
+    def reset(self, *, seed: Optional[int] = None, options: Optional[dict] = None):
+        if _gym is not None:
+            super().reset(seed=seed)
+        options = options or {}
+        feedback = None
+        if self.episode is not None and self._summary is not None and self.score is not None:
+            feedback = [{"n": self.episode["n"], "score": float(self.score(self._summary)), "workbench": self.episode["bench"]}]
+        made = self.local.call("scenario_episode", laboratory=self.laboratory, like=self.like, session=self.session, feedback=feedback, request=options.get("request"), days=self.days)
+        if "refused" in made:
+            # The serve was made and its episode was not: asked again by its number, never served a second time.
+            made = self.local.call("scenario_episode", laboratory=self.laboratory, like=self.like, session=self.session, serve=made["n"], days=self.days)
+            if "refused" in made:
+                raise RuntimeError(made["refused"])
+        if self.inner is not None:
+            self.inner.close()
+        self.inner = None
+        self.episode, self._summary = made, None
+        inner = TradingEnv(made["bench"], symbol=made["markets"][0], local=self.local, **self.env)
+        if len(inner.truth_meaning) > self.truth_width:
+            inner.close()
+            raise ValueError(f"this scenario's truth is {len(inner.truth_meaning)} wide and truth_width is {self.truth_width}")
+        self.inner = inner
+        obs, info = inner.reset(seed=seed)
+        self._summary = {"rewards": [], "steps": 0, "equity": 1.0, "info": info}
+        info["curriculum"] = {"session": self.session, "n": made.get("n"), "level": made.get("level"), "how": made.get("how"), "identity": made.get("identity")}
+        return self._padded(obs), info
+
+    def step(self, action):
+        if self.inner is None:
+            raise RuntimeError("reset first: no episode is under way")
+        obs, reward, terminated, truncated, info = self.inner.step(action)
+        sm = self._summary
+        sm["rewards"].append(reward)
+        sm["steps"] += 1
+        sm["info"] = info
+        if "equity" in info and self.inner.opening:
+            sm["equity"] = info["equity"] / self.inner.opening
+        return self._padded(obs), reward, terminated, truncated, info
+
+    def close(self) -> None:
+        try:
+            if self.inner is not None:
+                self.inner.close()
+                self.inner = None
+            self.curriculum_log = self.local.call("curriculum_report", session=self.session, log=True)["log"]
+            if self.log_to:
+                os.makedirs(self.log_to, exist_ok=True)
+                with open(os.path.join(self.log_to, f"{self.name}.session"), "w", encoding="utf-8", newline="") as fh:
+                    fh.write(self.curriculum_log)
+            self.local.call("curriculum_close", session=self.session)
+        finally:
+            self.local.call("generated_forget", laboratory=self.laboratory, episodes="all")
+
+
+class CurriculumMaker:
+    """**A pool's factory of ``CurriculumEnv``** (``bentrix.pool.pool(CurriculumMaker(...), workers, ...)``): worker
+    ``index`` gets a session of its own - seeded ``worker_seed(seed, index)`` and named ``<name>w<index>`` - over its
+    own workspace and the one store. A class, so it crosses into a worker's process by name."""
+
+    def __init__(self, laboratory: str, like: str, *, seed: int, policy: Union[str, Dict[str, Any]], name: str, **kwargs: Any):
+        self.laboratory, self.like, self.seed, self.policy, self.name, self.kwargs = laboratory, like, int(seed), policy, name, kwargs
+
+    def __call__(self, local: Any, index: int) -> CurriculumEnv:
+        return CurriculumEnv(local, self.laboratory, self.like, seed=worker_seed(self.seed, index), policy=self.policy, name=f"{self.name}w{index}", **self.kwargs)
 
 
 def register() -> None:

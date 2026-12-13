@@ -4,7 +4,11 @@ The values are this script's: Bentrix draws what it is handed and never computes
 the workbench's own, read up to its cursor and never past it, so a pushed study cannot see the future
 either: a time past the cursor is refused by name.
 
-    python examples/pushed_rsi.py            # the first chart of the first workbench
+From sdk/python, run:
+
+    python examples/pushed_rsi.py
+
+The script adds the study to the first chart in workspace response order, skipping workbenches with no charts.
 
 Standard library only.
 """
@@ -42,7 +46,7 @@ def rsi(closes, n=PERIOD):
 
 
 def first_chart(b):
-    """The first chart of the first workbench, and the workbench's address."""
+    """Return (workbench, chart) for the first chart in workspace response order."""
     state = b.workspace.get_state(depth="charts")
     for lab in state.get("laboratories", []):
         for bench in lab.get("benches", []):

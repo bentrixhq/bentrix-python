@@ -31,7 +31,7 @@ T = TypeVar("T")
 
 PROTOCOL_VERSION = "2026-07-28"
 CLIENT_NAME = "bentrix-python-sdk"
-CLIENT_VERSION = "0.3.1152"
+CLIENT_VERSION = "0.3.1198"
 
 #: **Busy, try again**: the JSON-RPC code Bentrix answers when it refused a request BEFORE doing
 #: anything with it - one program's 20 calls a second spent, too many connections or streams, a task

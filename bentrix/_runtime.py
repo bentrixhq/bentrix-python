@@ -21,6 +21,7 @@ returns a ``{"job": handle}`` that :class:`Job` polls.
 from __future__ import annotations
 
 import itertools
+import socket
 import time
 import urllib.error
 import urllib.parse
@@ -63,6 +64,22 @@ __all__ = [
     "BentrixError", "RpcError", "ToolError", "InputRequired", "IncompatibleCatalogue", "JobFailed",
     "Client", "Job", "plain", "identity", "deprecated", "expand_template",
 ]
+
+
+#: **This computer is dialled directly.** ``urllib`` takes a proxy from the environment (``HTTP_PROXY``) or, on Windows, from the system's settings,
+#: and asks it for 127.0.0.1 too: the token - and the pairing's secret - went to the proxy, and the call failed there.
+_direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def dial(req: urllib.request.Request, timeout: float) -> Any:
+    """Send ``req``: straight to an address of this computer, and as ``urllib`` finds its way to any other."""
+    opener = _direct.open if _wire.is_loopback(req.full_url) else urllib.request.urlopen
+    return opener(req, timeout=timeout)
+
+
+def _ran_out(e: BaseException) -> bool:
+    """Whether ``e`` is a call that ran out of time: the socket's own error (``socket.timeout`` before Python 3.10), or urllib's around it."""
+    return isinstance(e, (TimeoutError, socket.timeout)) or isinstance(getattr(e, "reason", None), (TimeoutError, socket.timeout))
 
 
 def identity(x: T) -> T:
@@ -168,16 +185,22 @@ class Client:
         rid = next(self._ids)
         headers, body = _wire.build_request(method, params, name, self._token, rid)
         req = urllib.request.Request(self.url, data=body, headers=headers, method="POST")
+        allowance = timeout or self._timeout
         try:
-            resp = urllib.request.urlopen(req, timeout=timeout or self._timeout)
-        except urllib.error.HTTPError as e:
-            raw = e.read()
-            raise _wire.error_from(raw, e.code) from None
-        with resp:
-            if _wire.is_event_stream(resp.headers.get("Content-Type", "")):
-                message = self._read_sse(resp, rid)
-            else:
-                message = _wire.message_of_body(resp.read())
+            try:
+                resp = dial(req, allowance)
+            except urllib.error.HTTPError as e:
+                raw = e.read()
+                raise _wire.error_from(raw, e.code) from None
+            with resp:
+                if _wire.is_event_stream(resp.headers.get("Content-Type", "")):
+                    message = self._read_sse(resp, rid)
+                else:
+                    message = _wire.message_of_body(resp.read())
+        except OSError as e:
+            if _ran_out(e):
+                raise _wire.timed_out(f"{method} {name}" if name else method, allowance) from None
+            raise
         return _wire.result_of(message)
 
     @staticmethod
@@ -251,6 +274,7 @@ class Client:
         A call answered ``busy`` or ``expired`` is asked again (five times, half a second apart) rather
         than ending the stream; a page saying ``rewound`` ends it with :class:`Rewound`, carrying the
         cursor to read on from, so nothing is handed twice unsaid (the strict audit of 2026-11-04, S3)."""
+        timeout_ms = _wire.watch_wait(timeout_ms)
         uri = expand_template(template, required, optional)
         cursor = after
         while True:

@@ -132,7 +132,7 @@ class AsyncClient:
             except asyncio.TimeoutError:
                 # 3.9 and 3.10 raise their own class from wait_for; the builtin is what every Python's caller catches.
                 what = f"{method} {name}" if name else method
-                raise TimeoutError(f"{what} did not answer in {allowance:g} s; it may have been carried out - read the book") from None
+                raise _wire.timed_out(what, allowance) from None
 
     async def _exchange(self, method: str, params: Dict[str, Any], name: Optional[str]) -> Dict[str, Any]:
         rid = next(self._ids)
@@ -213,6 +213,7 @@ class AsyncClient:
         """Items of a stream, forever: ``wait_for`` long-polls and a page is ``{items, next}``. A call answered ``busy`` or ``expired`` is asked
         again rather than ending the stream; a page saying ``rewound`` ends it with ``Rewound``. The cursor moves only when a page has arrived whole,
         so a stream stopped anywhere can be opened again from ``after=`` with nothing lost and nothing twice."""
+        timeout_ms = _wire.watch_wait(timeout_ms)
         uri = _wire.expand_template(template, required, optional, arm=False)
         cursor = after
         while True:

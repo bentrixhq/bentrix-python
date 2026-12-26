@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import ipaddress
 import json
 import urllib.parse
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
@@ -31,7 +32,7 @@ T = TypeVar("T")
 
 PROTOCOL_VERSION = "2026-07-28"
 CLIENT_NAME = "bentrix-python-sdk"
-CLIENT_VERSION = "0.3.1731"
+CLIENT_VERSION = "0.4.2542"
 
 #: **Busy, try again**: the JSON-RPC code Bentrix answers when it refused a request BEFORE doing
 #: anything with it - one program's 20 calls a second spent, too many connections or streams, a task
@@ -73,6 +74,28 @@ def request_timeout(base: float, args: Dict[str, Any]) -> float:
     """A call's allowance: the client's, or - when it asks the server to wait (``timeout_ms``) - that long and ``LONG_POLL_MARGIN_S`` more."""
     wait = args.get("timeout_ms")
     return max(base, wait / 1000.0 + LONG_POLL_MARGIN_S) if isinstance(wait, (int, float)) and not isinstance(wait, bool) else base
+
+
+def watch_wait(timeout_ms: Any) -> int:
+    """How long one wait of a stream lasts, in milliseconds. A wait of zero is refused in words: the stream is read forever, so a wait that returns
+    at once would ask the server again at once without end."""
+    if not isinstance(timeout_ms, (int, float)) or isinstance(timeout_ms, bool) or timeout_ms < 1:
+        raise ValueError("a stream's wait of zero would ask Bentrix again at once and never rest: give timeout_ms of at least 1")
+    return int(timeout_ms)
+
+
+def is_loopback(url: str) -> bool:
+    """Whether an address is this computer's own, which no proxy is asked for."""
+    host = urllib.parse.urlsplit(url).hostname or ""
+    try:
+        return host.lower() == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:  # a name, not an address
+        return False
+
+
+def timed_out(what: str, allowance: float) -> TimeoutError:
+    """**A call that ran out of time**: said once, the same words for both transports - the request may have been carried out."""
+    return TimeoutError(f"{what} did not answer in {allowance:g} s; it may have been carried out - read the book")
 
 
 def plain(value: Any) -> Any:
@@ -253,7 +276,7 @@ def job_step(handle: Optional[str], status: Dict[str, Any], parse: Callable[[Any
     failure or cancellation raised."""
     state = status.get("status")
     if state == "completed":
-        return True, parse(status.get("result", {}))
+        return True, parse(status.get("result") or {})
     if state in ("failed", "cancelled"):
         raise JobFailed(f"job {handle} {state}: {status.get('message', '')}")
     return False, None

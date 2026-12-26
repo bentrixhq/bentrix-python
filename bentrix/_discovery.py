@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-from ._runtime import BentrixError
+from ._runtime import BentrixError, dial
 
 ENDPOINT_FILE = "endpoint.json"
 SECRET_FILE = "local.secret"
@@ -185,7 +185,7 @@ def pair(url: str, secret: str, name: str, version: Optional[str] = None, timeou
         url.rstrip("/") + "/pair", data=body, headers={"Content-Type": "application/json"}, method="POST"
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with dial(req, timeout) as resp:
             doc = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         code, message = _error_of(e)
@@ -250,8 +250,7 @@ def open_link(key: str) -> Tuple[str, str]:
 
 def key_of(key: Optional[str] = None) -> Optional[str]:
     """**The key to present, if there is one**: the one given, else ``BENTRIX_AGENT_KEY``. A key is the bearer itself - nothing is paired and ``local.secret`` is not read."""
-    key = (key if key is not None else os.environ.get(KEY_ENV, "")).strip()
-    return key or None
+    return (key or "").strip() or os.environ.get(KEY_ENV, "").strip() or None
 
 
 def discover(folder: Optional[Path] = None, name: Optional[str] = None, key: Optional[str] = None) -> Tuple[str, str]:

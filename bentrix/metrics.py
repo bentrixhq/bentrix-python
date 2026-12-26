@@ -190,7 +190,8 @@ def metrics(equity: Sequence[Sequence[float]], trades: Sequence[float] = (), per
     annual = growth ** (1.0 / years) - 1.0 if (years is not None and years > 0) else None
     calmar = annual / dd_pct if (annual is not None and dd_pct > 0) else None
     srt = sorted(r)
-    k = min(max(int(math.ceil(n * (1.0 - level))), 1), len(srt))
+    # One less 0.95 is a hair over 0.05: without the allowance the sixth worst of 100 was taken for the fifth.
+    k = min(max(int(math.ceil(n * (1.0 - level) - 1e-9)), 1), len(srt))
     var_at = -srt[k - 1]
     es = -(sum(srt[:k]) / k)
     wins = [x for x in trades if x > 0]
